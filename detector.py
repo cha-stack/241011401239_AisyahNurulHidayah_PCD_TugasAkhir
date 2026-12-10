@@ -1,15 +1,3 @@
-"""
-detector.py - Segmentasi pembuluh darah retina dengan metode klasik PCD.
-
-Pipeline:
-  1. Ambil kanal hijau (kontras pembuluh paling jelas)
-  2. CLAHE (peningkatan kontras lokal)
-  3. Gaussian blur (kurangi noise)
-  4. Filter Frangi (tonjolkan struktur garis tipis)
-  5. Thresholding Otsu
-  6. Morfologi (buang objek kecil, tutup celah)
-  7. Masker lingkar fundus (buang tepi gelap)
-"""
 import cv2
 import numpy as np
 from PIL import Image
@@ -28,6 +16,7 @@ def resize_max(rgb, max_side=1024):
 
 def fov_mask(rgb):
     """Masker lingkar fundus (area retina), tepi gelap dibuang."""
+    #Membuat masker area lingkaran retina (Field of View) agar pinggiran hitam di luar mata tidak ikut dihitung.
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     _, m = cv2.threshold(gray, 20, 255, cv2.THRESH_BINARY)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
@@ -43,8 +32,10 @@ def fov_mask(rgb):
 
 def preprocess(rgb, use_clahe=True, clip_limit=2.0, tile_grid_size=(8, 8)):
     """Kanal hijau + (opsional) CLAHE."""
+    # Ambil kanal hijau karena kontras pembuluh paling tajam dibanding kanal merah/biru
     green = rgb[:, :, 1]
     if use_clahe:
+        # CLAHE: tingkatkan kontras lokal per blok 8x8, dibatasi clipLimit agar noise tidak ikut membesar
         clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=tile_grid_size)
         green = clahe.apply(green)
     return green
@@ -59,19 +50,6 @@ def segment_vessels(
     t_scale=0.8,
     mask=None,
 ):
-    """
-    Segmentasi pembuluh darah.
-
-    rgb       : array RGB uint8
-    use_clahe : pakai CLAHE atau tidak
-    clip_limit: batas kontras CLAHE
-    sigmas    : skala filter Frangi (ketebalan pembuluh)
-    min_size  : objek lebih kecil dari ini (piksel) dibuang
-    t_scale   : pengali threshold Otsu (<1 = lebih sensitif, >1 = lebih ketat)
-    mask      : masker FOV boolean opsional (jika None, dibuat otomatis)
-
-    return dict: green, enhanced, response, binary, mask, threshold
-    """
     if mask is None:
         mask = fov_mask(rgb)
     else:
@@ -80,25 +58,29 @@ def segment_vessels(
             mask = cv2.resize(mask.astype(np.uint8), (rgb.shape[1], rgb.shape[0]),
                               interpolation=cv2.INTER_NEAREST).astype(bool)
 
+    # 1. Kanal hijau & CLAHE: perjelas pembuluh darah pada area gelap/terang
     green = rgb[:, :, 1]
     enhanced = preprocess(rgb, use_clahe=use_clahe, clip_limit=clip_limit)
+
+    # 2. GaussianBlur 3x3: haluskan noise sebelum turunan orde kedua (Hessian)
     blurred = cv2.GaussianBlur(enhanced, (3, 3), 0)
 
-    # Pembuluh tampak gelap pada kanal hijau -> black_ridges=True
+    # 3. Filter Frangi (multiskala): tonjolkan struktur garis pembuluh gelap (black_ridges=True)
     resp = frangi(blurred.astype(np.float64) / 255.0, sigmas=sigmas, black_ridges=True)
     resp[~mask] = 0
 
-    # Normalisasi (potong outlier di persentil 99) supaya Otsu stabil
+    # 4. Normalisasi ke 0-1 (potong outlier persentil 99) supaya perhitungan Otsu stabil
     vals = resp[mask]
     hi = np.percentile(vals, 99) + 1e-12
     resp = np.clip(resp / hi, 0, 1)
 
+    # 5. Thresholding Otsu: tentukan ambang batas otomatis di dalam mask, lalu atur sensitivitas (t_scale)
     otsu_t = float(threshold_otsu(resp[mask]))
     t = otsu_t * t_scale
     binary = resp > t
     binary &= mask
 
-    # Morfologi: buang noise kecil, tutup celah kecil
+    # 6. Morfologi: buang noise bintik kecil (< min_size) & tutup celah kecil pada pembuluh (3x3)
     if min_size > 1:
         binary = remove_small_objects(binary, max_size=int(min_size) - 1)
     binary = cv2.morphologyEx(binary.astype(np.uint8), cv2.MORPH_CLOSE,
